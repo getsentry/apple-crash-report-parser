@@ -46,7 +46,7 @@ static THREAD_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
 static THREAD_STATE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?x)
-            ^Thread\ ([0-9]+)\ crashed\ with\ .*?\ Thread\ State:\s*$
+            ^Thread\ ([0-9]+)\ crashed\ with\ .*?\ Thread\ State(?:\ \([^)]*\))?:\s*$
         "#,
     )
     .unwrap()
@@ -87,15 +87,40 @@ static BINARY_IMAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
         r#"(?x)
             ^
                 \s*
-                (0x[0-9a-fA-F]+) \s*
+                (?P<addr>0x[0-9a-fA-F]+) \s*
                 -
                 \s*
-                (0x[0-9a-fA-F]+) \s+
-                \+?(.+)\s+
-                (\S+?)\s+
-                (?:\(([^)]+?)\))?\s+
-                <([^>]+?)>\s+
-                (.*?)
+                (?P<end_addr>0x[0-9a-fA-F]+) \s+
+                \+?(?P<name>.+)\s+
+                (?P<arch>\S+?)\s+
+                (?:\((?P<version>[^)]+?)\))?\s+
+                <(?P<uuid>[^>]+?)>\s+
+                (?P<path>.*?)
+            $
+        "#,
+    )
+    .unwrap()
+});
+
+/// Matches a binary image without a version that has a single space between the
+/// architecture and the UUID.
+///
+/// This is separate from `BINARY_IMAGE_RE`, because a single space there would let
+/// the version, such as `(1.0 - 2)`, match as a part of the name and the architecture.
+#[allow(clippy::unwrap_used)]
+static BINARY_IMAGE_NO_VERSION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?x)
+            ^
+                \s*
+                (?P<addr>0x[0-9a-fA-F]+) \s*
+                -
+                \s*
+                (?P<end_addr>0x[0-9a-fA-F]+) \s+
+                \+?(?P<name>[^<]+)\s+
+                (?P<arch>[^\s()<]+)\s
+                <(?P<uuid>[^>]+?)>\s+
+                (?P<path>.*?)
             $
         "#,
     )
@@ -471,13 +496,16 @@ impl AppleCrashReport {
                 ParsingState::BinaryImages => {
                     if line.is_empty() {
                         ParsingState::BinaryImages
-                    } else if let Some(caps) = BINARY_IMAGE_RE.captures(line) {
+                    } else if let Some(caps) = BINARY_IMAGE_RE
+                        .captures(line)
+                        .or_else(|| BINARY_IMAGE_NO_VERSION_RE.captures(line))
+                    {
                         let addr = parse_prefixed_hex_u64(
-                            &caps[1],
+                            &caps["addr"],
                             ParseErrorRepr::InvalidBinaryImageAddress,
                         )?;
                         let end_addr = parse_prefixed_hex_u64(
-                            &caps[2],
+                            &caps["end_addr"],
                             ParseErrorRepr::InvalidBinaryImageEndAddress,
                         )?;
                         rv.binary_images.push(BinaryImage {
@@ -485,13 +513,13 @@ impl AppleCrashReport {
                             size: end_addr
                                 .checked_sub(addr)
                                 .ok_or(ParseErrorRepr::InvalidBinaryImageAddressRange)?,
-                            uuid: caps[6]
+                            uuid: caps["uuid"]
                                 .parse()
                                 .map_err(ParseErrorRepr::InvalidImageIdentifier)?,
-                            arch: caps[4].to_string(),
-                            version: caps.get(5).map(|x| x.as_str().to_string()),
-                            name: caps[3].to_string(),
-                            path: caps[7].to_string(),
+                            arch: caps["arch"].to_string(),
+                            version: caps.name("version").map(|x| x.as_str().to_string()),
+                            name: caps["name"].to_string(),
+                            path: caps["path"].to_string(),
                         });
                         ParsingState::BinaryImages
                     } else {
@@ -601,6 +629,53 @@ mod tests {
             err.inner,
             ParseErrorRepr::InvalidFrameLineNumber(_)
         ));
+    }
+
+    #[test]
+    fn test_thread_state_with_bitness() {
+        for header in [
+            "ARM Thread State (64-bit)",
+            "ARM Thread State (32-bit)",
+            "ARM Thread State",
+        ] {
+            let report = format!(
+                "Thread 0 Crashed:\n0   App  0x1  main + 16\n\n\
+                 Thread 0 crashed with {header}:\n    x0: 0x1   x1: 0x2\n    pc: 0x3\n"
+            )
+            .parse::<AppleCrashReport>()
+            .unwrap();
+
+            let registers = report.threads[0].registers.as_ref().unwrap();
+            let registers: Vec<_> = registers.iter().map(|(k, v)| (k.as_str(), v.0)).collect();
+            assert_eq!(registers, [("pc", 3), ("x0", 1), ("x1", 2)], "{header}");
+            assert!(report.metadata.is_empty(), "{}", header);
+        }
+    }
+
+    #[test]
+    fn test_binary_image_spacing() {
+        for (image, name, arch, version) in [
+            ("App arm64", "App", "arm64", None),
+            ("App arm64 ", "App", "arm64", None),
+            ("+My App (Beta) arm64", "My App (Beta)", "arm64", None),
+            ("App (x86_64) ", "App", "(x86_64)", None),
+            ("App arm64 (1.0)", "App", "arm64", Some("1.0")),
+            ("My App arm64 (1.0 - 2)", "My App", "arm64", Some("1.0 - 2")),
+        ] {
+            let report = format!(
+                "Binary Images:\n0x1000 - 0x2000 {image} <{VALID_UUID}> /a b <c> d\n\
+                 0x3000 - 0x4000 Last arm64  <{VALID_UUID}> /Last"
+            )
+            .parse::<AppleCrashReport>()
+            .unwrap();
+
+            assert_eq!(report.binary_images.len(), 2, "{image}");
+            let parsed = &report.binary_images[0];
+            assert_eq!(parsed.name, name, "{image}");
+            assert_eq!(parsed.arch, arch, "{image}");
+            assert_eq!(parsed.version.as_deref(), version, "{image}");
+            assert_eq!(parsed.path, "/a b <c> d", "{image}");
+        }
     }
 
     #[test]
